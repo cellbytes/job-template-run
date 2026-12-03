@@ -17,6 +17,7 @@ underneath, picking the child for a request from the document it names.
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -25,7 +26,11 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import unquote, urlparse
 
-PROJECT_MARKERS = ("pyproject.toml", "ty.toml")
+# A `pyproject.toml` only roots a ty project when it configures ty. One that
+# merely packages a library nested inside a larger project (a uv workspace
+# member, say) is checked under the enclosing project's rules and venv, the way
+# that project's `make typecheck` checks it.
+TY_SECTION = re.compile(r"^\s*\[{1,2}\s*tool\s*\.\s*ty\s*[\].]", re.MULTILINE)
 
 # Requests that name no document. `workspace/symbol` is answered by every child
 # and the results concatenated; the rest go to the child that answered
@@ -78,17 +83,29 @@ def uri_to_path(uri: str) -> Path | None:
     return Path(unquote(parsed.path))
 
 
-def find_project_root(path: Path, fallback: Path) -> Path:
-    """Return the nearest ancestor of `path` that roots a Python project.
+def is_ty_project(directory: Path) -> bool:
+    """Tell whether `directory` holds a `ty.toml` or a ty-configured `pyproject.toml`."""
+    if (directory / "ty.toml").is_file():
+        return True
+    pyproject = directory / "pyproject.toml"
+    if not pyproject.is_file():
+        return False
+    try:
+        text = pyproject.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False
+    return TY_SECTION.search(text) is not None
 
-    Nearest wins so that a project nested inside another (inference under the
-    Django server) claims its own files. `fallback` is the workspace root, used
-    for files that sit outside any project.
+
+def find_project_root(path: Path, fallback: Path) -> Path:
+    """Return the nearest ancestor of `path` that roots a ty project.
+
+    Nearest wins so that a ty project nested inside another claims its own
+    files. `fallback` is the workspace root, used for files that sit outside
+    any project.
     """
     for candidate in [path, *path.parents]:
-        if not candidate.is_dir():
-            continue
-        if any((candidate / marker).exists() for marker in PROJECT_MARKERS):
+        if candidate.is_dir() and is_ty_project(candidate):
             return candidate
     return fallback
 
@@ -316,7 +333,7 @@ def discover_primary_project(root: Path) -> Path:
     wins only matters for `initialize` capabilities and `workspace/symbol`,
     both of which every ty child answers the same way.
     """
-    if any((root / marker).exists() for marker in PROJECT_MARKERS):
+    if is_ty_project(root):
         return root
     frontier = [(root, 0)]
     while frontier:
@@ -330,7 +347,7 @@ def discover_primary_project(root: Path) -> Path:
                 or entry.name in SCAN_SKIP
             ):
                 continue
-            if any((entry / marker).exists() for marker in PROJECT_MARKERS):
+            if is_ty_project(entry):
                 return entry
             frontier.append((entry, depth + 1))
     return root
